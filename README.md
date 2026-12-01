@@ -21,7 +21,7 @@ by adding `fwup_delta` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:fwup_delta, "~> 0.1.0"}
+    {:fwup_delta, "~> 0.3.0"}
   ]
 end
 ```

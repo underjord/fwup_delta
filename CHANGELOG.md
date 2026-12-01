@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.0
 
 - Only use an xdelta3 patch for a file when it is smaller than the file itself, and skip files under 22 bytes, where a patch cannot win.
 - Build the delta from a copy of the target firmware, replacing only the patched files, instead of re-zipping everything. Files that are not patched keep their original compression.
