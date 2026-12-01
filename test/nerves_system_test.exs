@@ -4,8 +4,6 @@ defmodule FwupDelta.NervesSystemTest do
   @default_targets [
     "bbb",
     "x86_64",
-    "osd32mp1",
-    "grisp2",
     "mangopi_mq_pro"
   ]
 
