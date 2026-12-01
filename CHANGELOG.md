@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Only use an xdelta3 patch for a file when it is smaller than the file itself, and skip files under 22 bytes, where a patch cannot win.
+- Build the delta from a copy of the target firmware, replacing only the patched files, instead of re-zipping everything. Files that are not patched keep their original compression.
+- Return `{:error, :no_changes_in_delta}` when no file got a useful patch, and `{:error, :delta_larger_than_target}` when the delta is not smaller than the target firmware. No delta file is left behind in either case.
+- `mix fwup.delta` reports these errors instead of crashing.
+
 ## v0.2.0
 
 - Remove files from deltas if they are not used in upgrade tasks.

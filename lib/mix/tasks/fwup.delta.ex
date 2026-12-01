@@ -17,8 +17,14 @@ defmodule Mix.Tasks.Fwup.Delta do
   def run(argv) do
     case argv do
       [source, target] ->
-        {:ok, %{filepath: filepath}} = FwupDelta.generate({:local, source}, {:local, target})
-        Mix.shell().info("Delta file generated at #{filepath}")
+        case FwupDelta.generate({:local, source}, {:local, target}) do
+          {:ok, %{filepath: filepath}} ->
+            Mix.shell().info("Delta file generated at #{filepath}")
+
+          {:error, reason} ->
+            Mix.shell().error("No delta file generated: #{inspect(reason)}")
+            exit({:shutdown, 1})
+        end
 
       _ ->
         Mix.shell().error("""
