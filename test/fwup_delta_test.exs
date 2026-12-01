@@ -1,6 +1,8 @@
 defmodule FwupDeltaTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   @raw File.read!("test/fixtures/raw.conf")
   @raw_add_file File.read!("test/fixtures/raw-add-file.conf")
   @raw_two_files File.read!("test/fixtures/raw-two-files.conf")
@@ -652,6 +654,40 @@ defmodule FwupDeltaTest do
               data/first
               data/second
               """, 0} = System.cmd("unzip", ["-Z1", delta_path])
+    end
+
+    @tag :tmp_dir
+    test "use the target firmware's block cache size as the source window", %{tmp_dir: dir} do
+      source_conf_path = Path.join(dir, "source.conf")
+      File.write!(source_conf_path, @raw)
+      target_conf_path = Path.join(dir, "target.conf")
+      File.write!(target_conf_path, "block-cache-size-mb = 2\n" <> @raw)
+
+      data_path_1 = Path.join(dir, "data-1")
+      data_1 = for _ <- 1..100, into: <<>>, do: random_bytes(36)
+      File.write!(data_path_1, data_1)
+
+      data_path_2 = Path.join(dir, "data-2")
+      data_2 = for _ <- 1..100, into: data_1, do: random_bytes(36)
+      File.write!(data_path_2, data_2)
+
+      fw_a = build_fw!(Path.join(dir, "a.fw"), source_conf_path, data_path_1)
+      fw_b = build_fw!(Path.join(dir, "b.fw"), target_conf_path, data_path_2)
+
+      {result, log} =
+        with_log(fn ->
+          FwupDelta.do_generate(fw_a, fw_b, Path.join(dir, "delta.fw"), Path.join(dir, "work"))
+        end)
+
+      assert {:ok, %{filepath: delta_path, fwup_metadata: %{block_cache_size_mb: 2}}} = result
+      assert log =~ "Using a source window of 2 MB"
+
+      img_a = complete!(fw_a, Path.join(dir, "a.img"))
+      img_b = complete!(fw_b, Path.join(dir, "b.img"))
+
+      upgrade!(delta_path, img_a)
+
+      assert compare_images?({img_b, 1024, 1024}, {img_a, 2048, 1024})
     end
 
     @tag :tmp_dir
