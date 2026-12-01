@@ -3,6 +3,7 @@ defmodule FwupDeltaTest do
 
   @raw File.read!("test/fixtures/raw.conf")
   @raw_add_file File.read!("test/fixtures/raw-add-file.conf")
+  @raw_two_files File.read!("test/fixtures/raw-two-files.conf")
   @fat File.read!("test/fixtures/fat.conf")
   @raw_encrypted File.read!("test/fixtures/raw-encrypted.conf")
   @mixed File.read!("test/fixtures/mixed.conf")
@@ -37,6 +38,22 @@ defmodule FwupDeltaTest do
              stderr_to_stdout: true,
              env: [
                {"TEST_1", data_path}
+             ]
+           ) do
+        {_, 0} ->
+          path
+
+        {output, status} ->
+          flunk("Error in fwup with status #{status}:\n#{output}")
+      end
+    end
+
+    defp build_fw!(path, fwup_path, data_path_1, data_path_2) do
+      case System.cmd("fwup", ["-c", "-f", fwup_path, "-o", path],
+             stderr_to_stdout: true,
+             env: [
+               {"TEST_1", data_path_1},
+               {"TEST_2", data_path_2}
              ]
            ) do
         {_, 0} ->
@@ -622,12 +639,134 @@ defmodule FwupDeltaTest do
        }} =
         FwupDelta.do_generate(fw_a, fw_b, Path.join(dir, "delta.fw"), Path.join(dir, "work"))
 
+      # Target firmware order, without the file the upgrade task does not use
       assert {"""
               meta.conf
               data/first
               data/second
-              data/
+              data/third
+              """, 0} = System.cmd("unzip", ["-Z1", fw_b])
+
+      assert {"""
+              meta.conf
+              data/first
+              data/second
               """, 0} = System.cmd("unzip", ["-Z1", delta_path])
+    end
+
+    @tag :tmp_dir
+    test "do not generate individual delta patches that would be larger than the target", %{
+      tmp_dir: dir
+    } do
+      fwup_conf_path = Path.join(dir, "fwup.conf")
+      File.write!(fwup_conf_path, @raw_two_files)
+
+      File.mkdir(Path.join(dir, "source"))
+
+      data_path_source_1 = Path.join([dir, "source", "data-1"])
+      data_source_1 = random_bytes(10)
+      File.write!(data_path_source_1, data_source_1)
+
+      data_path_source_2 = Path.join([dir, "source", "data-2"])
+      data_source_2 = random_bytes(100)
+      File.write!(data_path_source_2, data_source_2)
+
+      File.mkdir(Path.join(dir, "target"))
+
+      data_path_target_1 = Path.join([dir, "target", "data-1"])
+      data_target_1 = data_source_1
+      File.write!(data_path_target_1, data_target_1)
+
+      data_path_target_2 = Path.join([dir, "target", "data-2"])
+      data_target_2 = data_source_2 <> random_bytes(20)
+      File.write!(data_path_target_2, data_target_2)
+
+      fw_a =
+        build_fw!(Path.join(dir, "a.fw"), fwup_conf_path, data_path_source_1, data_path_source_2)
+
+      fw_b =
+        build_fw!(Path.join(dir, "b.fw"), fwup_conf_path, data_path_target_1, data_path_target_2)
+
+      %{size: source_size} = File.stat!(fw_a)
+      %{size: target_size} = File.stat!(fw_b)
+
+      {:ok,
+       %{
+         filepath: delta_path,
+         fwup_metadata: %{},
+         size: delta_size,
+         source_size: ^source_size,
+         target_size: ^target_size
+       }} =
+        FwupDelta.do_generate(fw_a, fw_b, Path.join(dir, "delta.fw"), Path.join(dir, "work"))
+
+      assert %{size: ^delta_size} = File.stat!(delta_path)
+      assert delta_size < target_size
+
+      # The tiny file is shipped as it is, not as a patch
+      assert {^data_target_1, 0} = System.cmd("unzip", ["-p", delta_path, "data/first"])
+      refute match?({^data_target_2, 0}, System.cmd("unzip", ["-p", delta_path, "data/second"]))
+
+      img_a = complete!(fw_a, Path.join(dir, "a.img"))
+      img_b = complete!(fw_b, Path.join(dir, "b.img"))
+
+      upgrade!(delta_path, img_a)
+
+      assert compare_images?({img_b, 1024, 1024}, {img_a, 2048, 1024})
+    end
+
+    @tag :tmp_dir
+    test "do not generate deltas if all generated files are larger than the target file", %{
+      tmp_dir: dir
+    } do
+      fwup_conf_path = Path.join(dir, "fwup.conf")
+      File.write!(fwup_conf_path, @raw)
+
+      data_path_1 = Path.join(dir, "data-1")
+      data_1 = random_bytes(10)
+      File.write!(data_path_1, data_1)
+
+      data_path_2 = Path.join(dir, "data-2")
+      data_2 = data_1
+      File.write!(data_path_2, data_2)
+
+      fw_a = build_fw!(Path.join(dir, "a.fw"), fwup_conf_path, data_path_1)
+      fw_b = build_fw!(Path.join(dir, "b.fw"), fwup_conf_path, data_path_2)
+      %{size: source_size} = File.stat!(fw_a)
+      %{size: target_size} = File.stat!(fw_b)
+
+      assert source_size == target_size
+
+      delta_path = Path.join(dir, "delta.fw")
+
+      assert {:error, :no_changes_in_delta} =
+               FwupDelta.do_generate(fw_a, fw_b, delta_path, Path.join(dir, "work"))
+
+      refute File.exists?(delta_path)
+    end
+
+    @tag :tmp_dir
+    test "fail to generate delta that is larger than the target", %{tmp_dir: dir} do
+      fwup_conf_path = Path.join(dir, "fwup.conf")
+      File.write!(fwup_conf_path, @raw)
+
+      data_path_1 = Path.join(dir, "data-1")
+      data_1 = <<0::size(32 * 8)>>
+      File.write!(data_path_1, data_1)
+
+      data_path_2 = Path.join(dir, "data-2")
+      data_2 = data_1
+      File.write!(data_path_2, data_2)
+
+      fw_a = build_fw!(Path.join(dir, "a.fw"), fwup_conf_path, data_path_1)
+      fw_b = build_fw!(Path.join(dir, "b.fw"), fwup_conf_path, data_path_2)
+
+      delta_path = Path.join(dir, "delta.fw")
+
+      assert {:error, :delta_larger_than_target} =
+               FwupDelta.do_generate(fw_a, fw_b, delta_path, Path.join(dir, "work"))
+
+      refute File.exists?(delta_path)
     end
   end
 

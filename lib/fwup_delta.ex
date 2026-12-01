@@ -5,6 +5,10 @@ defmodule FwupDelta do
 
   require Logger
 
+  # Below this size a patch cannot be smaller than the file it replaces: the
+  # xdelta3 overhead alone takes more room in the best case.
+  @delta_overhead_limit 22
+
   @type firmware() :: {:url, String.t()} | {:local, String.t()}
   @type confirmed_path() :: String.t()
 
@@ -39,6 +43,27 @@ defmodule FwupDelta do
     end
   end
 
+  @doc """
+  Generate a delta from the firmware at `source_path` to the firmware at
+  `target_path`, writing it to `output_path`.
+
+  The delta starts as a copy of the target firmware. Each file the upgrade
+  tasks can apply as a delta is replaced by an xdelta3 patch, but only when the
+  patch is smaller than the file it replaces. Files the upgrade tasks do not use
+  are removed.
+
+  Besides errors from reading, extracting or validating the firmware, this
+  returns:
+
+    * `{:error, :no_delta_support_in_firmware}` when the target firmware has no
+      delta-enabled resources.
+    * `{:error, :no_changes_in_delta}` when no file got a patch smaller than
+      itself, so the delta would only be the target firmware again.
+    * `{:error, :delta_larger_than_target}` when the finished delta is not
+      smaller than the target firmware.
+
+  On these errors nothing is left at `output_path`.
+  """
   @spec do_generate(
           source_path :: String.t(),
           target_path :: String.t(),
@@ -49,6 +74,7 @@ defmodule FwupDelta do
     source_work_dir = Path.join(work_dir, "source")
     target_work_dir = Path.join(work_dir, "target")
     output_work_dir = Path.join(work_dir, "output")
+    output_path = Path.expand(output_path)
 
     with :ok <- File.mkdir_p(work_dir),
          :ok <- File.mkdir_p(source_work_dir),
@@ -58,7 +84,6 @@ defmodule FwupDelta do
          {:ok, %{size: target_size}} <- File.stat(target_path),
          {_, 0} <- System.cmd("unzip", ["-qq", source_path, "-d", source_work_dir], env: []),
          {_, 0} <- System.cmd("unzip", ["-qq", target_path, "-d", target_work_dir], env: []),
-         {files_list, 0} <- System.cmd("unzip", ["-Z1", target_path], env: []),
          {:ok, source_meta_conf} <- File.read(Path.join(source_work_dir, "meta.conf")),
          {:ok, target_meta_conf} <- File.read(Path.join(target_work_dir, "meta.conf")),
          {:ok, tool_metadata} <- get_tool_metadata(Path.join(target_work_dir, "meta.conf")),
@@ -69,82 +94,99 @@ defmodule FwupDelta do
          {:ok, all_delta_files} <- delta_files(deltas) do
       Logger.info("Generating delta for files: #{Enum.join(all_delta_files, ", ")}")
 
-      _ =
-        for absolute <- Path.wildcard(target_work_dir <> "/**"), not File.dir?(absolute) do
-          path = Path.relative_to(absolute, target_work_dir)
+      target_data_dir = Path.join(target_work_dir, "data")
 
-          output_path = Path.join(output_work_dir, path)
-
-          output_path
-          |> Path.dirname()
-          |> File.mkdir_p!()
-
-          _ =
-            case path do
-              "meta." <> _ ->
-                File.cp!(Path.join(target_work_dir, path), Path.join(output_work_dir, path))
-
-              "data/" <> subpath ->
-                if subpath in all_delta_files do
-                  source_filepath = Path.join(source_work_dir, path)
-                  target_filepath = Path.join(target_work_dir, path)
-
-                  case File.stat(source_filepath) do
-                    {:ok, %{size: f_source_size}} ->
-                      args = [
-                        "-A",
-                        "-S",
-                        "-f",
-                        "-s",
-                        source_filepath,
-                        target_filepath,
-                        output_path
-                      ]
-
-                      %{size: f_target_size} = File.stat!(target_filepath)
-
-                      {_, 0} = System.cmd("xdelta3", args, stderr_to_stdout: true, env: [])
-                      %{size: f_delta_size} = File.stat!(output_path)
-
-                      Logger.info(
-                        "Generated delta for #{path}, from #{Float.round(f_source_size / 1024 / 1024, 1)} MB to #{Float.round(f_target_size / 1024 / 1024, 1)} MB via delta of #{Float.round(f_delta_size / 1024 / 1024, 1)} MB"
-                      )
-
-                    {:error, :enoent} ->
-                      File.cp!(target_filepath, output_path)
-                  end
-                else
-                  if subpath in task_files do
-                    File.cp!(Path.join(target_work_dir, path), Path.join(output_work_dir, path))
-                  else
-                    # Skip the file, it isn't actually used for the upgrade task
-                    :ok
-                  end
-                end
-            end
+      data_files =
+        for absolute <- Path.wildcard(Path.join(target_data_dir, "**")),
+            not File.dir?(absolute) do
+          Path.relative_to(absolute, target_data_dir)
         end
 
-      # firmware archive files order matters:
-      # 1. meta.conf.ed25519 (optional)
-      # 2. meta.conf
-      # 3. other...
-      # so we grab the order of the target firmware from the zip/fw file
+      patched =
+        data_files
+        |> Enum.filter(&(&1 in all_delta_files))
+        |> Enum.map(&maybe_generate_delta(&1, source_work_dir, target_work_dir, output_work_dir))
+        |> Enum.reject(&is_nil/1)
 
-      files_list
-      |> String.split("\n")
-      |> Enum.map(&String.trim/1)
-      |> Enum.each(&add_to_zip(&1, output_work_dir, output_path))
+      unused = for file <- data_files, file not in task_files, do: Path.join("data", file)
 
-      {:ok, %{size: size}} = File.stat(output_path)
+      # Start from a copy of the target firmware and swap in only the patches
+      # that pay off. Everything else, including the entry order fwup needs
+      # (meta.conf.* and meta.conf first), stays as the target was built.
+      with {:patched, [_ | _]} <- {:patched, patched},
+           :ok <- File.cp(target_path, output_path),
+           :ok <- zip(["-9", output_path | patched], output_work_dir),
+           :ok <- if(unused == [], do: :ok, else: zip(["-d", output_path | unused], work_dir)),
+           {:ok, %{size: size}} <- File.stat(output_path),
+           {:smaller, true} <- {:smaller, size < target_size} do
+        {:ok,
+         %{
+           filepath: output_path,
+           size: size,
+           source_size: source_size,
+           target_size: target_size,
+           fwup_metadata: tool_metadata
+         }}
+      else
+        {:patched, []} ->
+          {:error, :no_changes_in_delta}
 
-      {:ok,
-       %{
-         filepath: output_path,
-         size: size,
-         source_size: source_size,
-         target_size: target_size,
-         fwup_metadata: tool_metadata
-       }}
+        {:smaller, false} ->
+          _ = File.rm(output_path)
+          {:error, :delta_larger_than_target}
+
+        {:error, _} = error ->
+          _ = File.rm(output_path)
+          error
+      end
+    end
+  end
+
+  # Returns the archive path of the patch for `file` (relative to the output
+  # work dir), or nil when the target file should be shipped as it is.
+  defp maybe_generate_delta(file, source_work_dir, target_work_dir, output_work_dir) do
+    path = Path.join("data", file)
+    source_filepath = Path.join(source_work_dir, path)
+    target_filepath = Path.join(target_work_dir, path)
+    output_filepath = Path.join(output_work_dir, path)
+
+    with {:ok, %{size: source_size}} <- File.stat(source_filepath),
+         %{size: target_size} = File.stat!(target_filepath),
+         :ok <- check_target_size(path, target_size) do
+      :ok = File.mkdir_p(Path.dirname(output_filepath))
+      args = ["-A", "-S", "-f", "-s", source_filepath, target_filepath, output_filepath]
+      {_, 0} = System.cmd("xdelta3", args, stderr_to_stdout: true, env: [])
+      %{size: delta_size} = File.stat!(output_filepath)
+
+      sizes = "#{mb(source_size)} MB to #{mb(target_size)} MB via delta of #{mb(delta_size)} MB"
+
+      if delta_size < target_size do
+        Logger.info("Generated delta for #{path}, from #{sizes}")
+        path
+      else
+        Logger.info("Skipping delta for #{path}, it is not smaller than the file: #{sizes}")
+        nil
+      end
+    else
+      # Not in the source firmware: a new file, shipped whole.
+      {:error, :enoent} -> nil
+      :skip -> nil
+    end
+  end
+
+  defp check_target_size(path, size) when size < @delta_overhead_limit do
+    Logger.info("Skipping delta for #{path}, it is under #{@delta_overhead_limit} bytes.")
+    :skip
+  end
+
+  defp check_target_size(_path, _size), do: :ok
+
+  defp mb(bytes), do: Float.round(bytes / 1024 / 1024, 1)
+
+  defp zip(args, cd) do
+    case System.cmd("zip", ["-q" | args], cd: cd, stderr_to_stdout: true, env: []) do
+      {_, 0} -> :ok
+      {output, status} -> {:error, {:zip_failed, status, output}}
     end
   end
 
@@ -207,22 +249,6 @@ defmodule FwupDelta do
     |> case do
       [] -> {:error, :no_delta_support_in_firmware}
       delta_files -> {:ok, delta_files}
-    end
-  end
-
-  defp add_to_zip(glob, workdir, output) do
-    workdir
-    |> Path.join(glob)
-    |> Path.wildcard()
-    |> case do
-      [] ->
-        :ok
-
-      paths ->
-        args = ["-r", "-qq", output | Enum.map(paths, &Path.relative_to(&1, workdir))]
-        {_, 0} = System.cmd("zip", args, cd: workdir, env: [])
-
-        :ok
     end
   end
 end
