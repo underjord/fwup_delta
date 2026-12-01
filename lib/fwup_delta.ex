@@ -94,6 +94,7 @@ defmodule FwupDelta do
          {:ok, all_delta_files} <- delta_files(deltas) do
       Logger.info("Generating delta for files: #{Enum.join(all_delta_files, ", ")}")
 
+      source_window = source_window_args(tool_metadata)
       target_data_dir = Path.join(target_work_dir, "data")
 
       data_files =
@@ -105,7 +106,15 @@ defmodule FwupDelta do
       patched =
         data_files
         |> Enum.filter(&(&1 in all_delta_files))
-        |> Enum.map(&maybe_generate_delta(&1, source_work_dir, target_work_dir, output_work_dir))
+        |> Enum.map(
+          &maybe_generate_delta(
+            &1,
+            source_work_dir,
+            target_work_dir,
+            output_work_dir,
+            source_window
+          )
+        )
         |> Enum.reject(&is_nil/1)
 
       unused = for file <- data_files, file not in task_files, do: Path.join("data", file)
@@ -144,7 +153,13 @@ defmodule FwupDelta do
 
   # Returns the archive path of the patch for `file` (relative to the output
   # work dir), or nil when the target file should be shipped as it is.
-  defp maybe_generate_delta(file, source_work_dir, target_work_dir, output_work_dir) do
+  defp maybe_generate_delta(
+         file,
+         source_work_dir,
+         target_work_dir,
+         output_work_dir,
+         source_window
+       ) do
     path = Path.join("data", file)
     source_filepath = Path.join(source_work_dir, path)
     target_filepath = Path.join(target_work_dir, path)
@@ -154,7 +169,11 @@ defmodule FwupDelta do
          %{size: target_size} = File.stat!(target_filepath),
          :ok <- check_target_size(path, target_size) do
       :ok = File.mkdir_p(Path.dirname(output_filepath))
-      args = ["-A", "-S", "-f", "-s", source_filepath, target_filepath, output_filepath]
+
+      args =
+        source_window ++
+          ["-A", "-S", "-f", "-s", source_filepath, target_filepath, output_filepath]
+
       {_, 0} = System.cmd("xdelta3", args, stderr_to_stdout: true, env: [])
       %{size: delta_size} = File.stat!(output_filepath)
 
@@ -173,6 +192,19 @@ defmodule FwupDelta do
       :skip -> nil
     end
   end
+
+  # The xdelta3 source window decides how large a patch can get and how much
+  # memory applying it takes: a larger window gives a smaller patch but needs
+  # more RAM on the device. When the firmware sets block-cache-size-mb, use that
+  # as the window. This is the target firmware's value on purpose, so that if
+  # devices run out of memory applying deltas, rebuilding the target with a
+  # smaller block cache fixes it. Without the setting, xdelta3 uses its default.
+  defp source_window_args(%{block_cache_size_mb: mb}) when is_integer(mb) and mb > 0 do
+    Logger.info("Using a source window of #{mb} MB to match block-cache-size-mb")
+    ["-B", Integer.to_string(mb * 1024 * 1024)]
+  end
+
+  defp source_window_args(_tool_metadata), do: []
 
   defp check_target_size(path, size) when size < @delta_overhead_limit do
     Logger.info("Skipping delta for #{path}, it is under #{@delta_overhead_limit} bytes.")

@@ -6,6 +6,8 @@
 - Build the delta from a copy of the target firmware, replacing only the patched files, instead of re-zipping everything. Files that are not patched keep their original compression.
 - Return `{:error, :no_changes_in_delta}` when no file got a useful patch, and `{:error, :delta_larger_than_target}` when the delta is not smaller than the target firmware. No delta file is left behind in either case.
 - `mix fwup.delta` reports these errors instead of crashing.
+- Require confuse 0.4, which reads `block-cache-size-mb` from fwup configs.
+- When the target firmware sets `block-cache-size-mb`, pass it to xdelta3 as the source window (`-B`), as NervesHub does.
 
 ## v0.2.0
 
