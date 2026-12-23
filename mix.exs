@@ -4,7 +4,7 @@ defmodule FwupDelta.MixProject do
   def project do
     [
       app: :fwup_delta,
-      version: "0.3.0",
+      version: "0.3.1",
       elixir: "~> 1.17",
       start_permanent: Mix.env() == :prod,
       consolidate_protocols: Mix.env() != :dev,
@@ -65,8 +65,8 @@ defmodule FwupDelta.MixProject do
   defp deps do
     [
       {:igniter, "~> 0.6", optional: true, runtime: false},
-      {:nstandard, "~> 0.1"},
-      {:confuse, "~> 0.4"},
+      {:nstandard, "~> 0.5", only: [:dev, :test], runtime: false},
+      {:confuse, "~> 0.4.1"},
       {:ex_doc, "~> 0.31", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.0", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},

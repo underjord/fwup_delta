@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.1
+
+- Scope `nstandard` to the `:dev` and `:test` environments so it is no longer pulled in as a dependency of the released package.
+- Require confuse 0.4.1, which no longer pulls in `nstandard` either.
+- Update dependencies.
+
 ## v0.3.0
 
 - Only use an xdelta3 patch for a file when it is smaller than the file itself, and skip files under 22 bytes, where a patch cannot win.
